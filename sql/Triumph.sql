@@ -2,7 +2,7 @@ SET NOCOUNT ON
 
 declare @sf varchar(30), @nomzak varchar(30), @docid integer
 
-set @sf = 'ФА26-544366'
+set @sf = 'ФА26-546344'
 
 select @nomzak = sih.[Order No_] 
 from NAV.dbo.[Юнидент$Sales Invoice Header] sih

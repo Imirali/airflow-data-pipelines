@@ -14,6 +14,9 @@ def get_previous_business_day():
     else:
         return today - timedelta(days=1)
 
+DB_NAME = 'UD_OLAP'
+
+
 today_str = datetime.now().strftime("%Y%m%d")
 
 yesterday = get_previous_business_day()
@@ -49,7 +52,7 @@ export_success = False
 upload_success = False
 
 try:
-    with get_db_conn() as conn:
+    with get_db_conn(DB_NAME) as conn:
         try:
             with conn.cursor() as cursor:
                 cursor.execute("""exec ZHE_create_table45""")

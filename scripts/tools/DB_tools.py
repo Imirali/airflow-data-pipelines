@@ -7,8 +7,8 @@ from .logger_setup import logger
 
 load_dotenv()
 
-
-def get_db_conn() -> pyodbc.Connection:
+@logger.catch
+def get_db_conn(db_name: str) -> pyodbc.Connection:
     """
     Connection to DB
     args
@@ -19,7 +19,7 @@ def get_db_conn() -> pyodbc.Connection:
 
     driver: str = os.getenv("DB_DRIVER")
     server: str = os.getenv("DB_SERVER")
-    database: str = os.getenv("DB_DATABASE")
+    database: str = db_name
     user: str = os.getenv("DB_USER")
     password: str = os.getenv("DB_PASSWORD")
 
@@ -35,7 +35,7 @@ def get_db_conn() -> pyodbc.Connection:
         logger.error(f"Failed to connect to database: {e}")
         raise
 
-
+@logger.catch
 def exec_the_procedure(proc_name: str, conn: pyodbc.Connection) -> tuple:
     """
     Execute stored procedure and return data

@@ -1,391 +1,373 @@
 import os
-from dbf import Table
-from datetime import datetime, date
-from decimal import Decimal
-import sys
-import pyodbc
-from loguru import logger
-import time
 import re
 import shutil
-from dotenv import load_dotenv
-from .mail_sender_triumf import send_email_notification_triumf
+import sys
+from datetime import datetime, date
+from decimal import Decimal
+from typing import TypedDict
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
 
-path = os.path.join("C:\\", "imir_docs", "airflow-data-pipelines", "logs", "triumph.log")
+import dbf
+import pyodbc
+from dbf import Table
+from dotenv import load_dotenv
+from loguru import logger
+
+# ============================================
+# ЛОГИРОВАНИЕ
+# ============================================
+LOG_PATH = os.path.join("C:\\", "imir_docs", "airflow-data-pipelines", "logs", "triumph.log")
 
 logger.remove()
-
 logger.add(
     sys.stdout,
-    format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
+    format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | "
+           "<cyan>{name}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
     level="INFO",
 )
 logger.add(
-    path,
+    LOG_PATH,
     rotation="10 MB",
     encoding="utf-8",
-    level="DEBUG",
+    level="INFO",
     format="{time:YYYY-MM-DD HH:mm:ss} | {level: <8} | {name}:{line} - {message}",
 )
 
-
-def get_db_conn() -> pyodbc.Connection:
-    """
-    Connection to DB
-    args
-        none
-    returns
-        conn.obj
-    """
-    load_dotenv()
-    driver: str = os.getenv("DB_DRIVER")
-    server: str = os.getenv("DB_SERVER")
-    database: str = 'UD'
-    user: str = os.getenv("DB_USER")
-    password: str = os.getenv("DB_PASSWORD")
-
-    conn_str: str = f"DRIVER={{{driver}}}; SERVER={server}; DATABASE={database}; UID={user}; PWD={password}"
-
-    try:
-        conn: pyodbc.Connection = pyodbc.connect(conn_str)
-        logger.info(
-            f"Successfully connected to database '{database}' on server '{server}'"
-        )
-        return conn
-    except pyodbc.Error as e:
-        logger.error(f"Failed to connect to database: {e}")
-        raise
-
-
-def archive_old_files(directory: str, old_dir: str = "old"):
-    """
-    Moves all existing .dbf files from directory to old subdirectory
-    
-    Args:
-        directory: Directory containing DBF files
-        old_dir: Subdirectory name for old files (default: 'old')
-    """
-    old_path = os.path.join(directory, old_dir)
-    
-    # Create old directory if it doesn't exist
-    os.makedirs(old_path, exist_ok=True)
-    
-    # Find all .dbf files in the main directory
-    moved_count = 0
-    for filename in os.listdir(directory):
-        if filename.endswith('.dbf'):
-            source_path = os.path.join(directory, filename)
-            
-            # Generate unique name with timestamp to avoid conflicts
-            base_name = os.path.splitext(filename)[0]
-            timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            new_filename = f"{base_name}_{timestamp}.dbf"
-            dest_path = os.path.join(old_path, new_filename)
-            
-            try:
-                shutil.move(source_path, dest_path)
-                logger.info(f"Moved old file: {filename} -> old/{new_filename}")
-                moved_count += 1
-            except Exception as e:
-                logger.error(f"Failed to move {filename}: {e}")
-    
-    if moved_count == 0:
-        logger.info("No old DBF files found to archive")
-    else:
-        logger.info(f"Archived {moved_count} old file(s)")
-
-
 # ============================================
-# FIELD STRUCTURE (for dbf library)
-# Format: 'FIELD_NAME TYPE(length,decimals)'
+# КОНСТАНТЫ
 # ============================================
+CUSTOMER = 'ООО \"ФК ТРИУМФ\"'
+OUTPUT_DIR = r"C:\imir_docs\exports\triumph"
+
+SMTP_HOST = "E17.ud.ru"
+SMTP_PORT = 25
+EMAIL_FROM = "i.bayrambekov@unident.net"
+EMAIL_TO = "i.bayrambekov@unident.net"
+
 FIELDS = [
-    'NZAKAZA C(20)',      # Order number
-    'DCODE C(20)',        # Document number
-    'DATE_DOC D',         # Document date
-    'CODE C(11)',         # Supplier product code
-    'PRODUCT C(100)',     # Product name (required)
-    'NAME_PRO C(50)',     # Manufacturer (required)
-    'COUNTRY C(50)',      # Country of origin
-    'KOLVO N(10,0)',      # Quantity (required)
-    'EI C(20)',           # Unit of measurement
-    'KOL_PACK N(10,0)',   # Package size
-    'VES N(10,3)',        # Weight
-    'VOLUME N(10,8)',     # Volume
-    'TEMP C(50)',         # Temperature regime
-    'EAN13 C(13)',        # Manufacturer barcode
-    'PRICE_NDS N(10,2)',  # Price with VAT (required)
-    'CENO_Z N(10,2)',     # Price without VAT (for Vital and Essential Drugs)
-    'PRPRCS C(50)',       # Price history (for Vital and Essential Drugs)
-    'NDS N(2,0)',         # VAT rate % (required)
-    'SUMMA N(10,2)',      # Total with VAT (required)
-    'SUM_NDS N(10,2)',    # VAT amount
-    'GTD C(30)',          # Customs declaration number
-    'ORG_SERT C(100)',    # Certification authority
-    'SERT_N C(100)',      # Certificate number
-    'DAT_SERT D',         # Certificate issue date
-    'DECL C(100)',        # Declarant
-    'SERIES C(50)',       # Manufacturer series
-    'DZ D',               # Product release date
-    'SROK_S D',           # Expiration date
-    'GV N(1,0)',          # Vital and Essential Drug flag (1-VED, 0-not VED)
-    'MARKTAG N(1,0)',     # Marking flag (1-marked, 0-not marked)
-    'PLACEID C(20)',      # Place of activity identifier (required)
-    'ACCEPT N(1,0)',      # Acceptance method (0-reverse, 1-direct)
-    'DTPROIZ D',          # Manufacturer sale date
-    'GTIN C(14)',         # GTIN
+    'NZAKAZA C(20)', 'DCODE C(20)', 'DATE_DOC D', 'CODE C(11)', 'PRODUCT C(100)',
+    'NAME_PRO C(50)', 'COUNTRY C(50)', 'KOLVO N(10,0)', 'EI C(20)', 'KOL_PACK N(10,0)',
+    'VES N(10,3)', 'VOLUME N(10,8)', 'TEMP C(50)', 'EAN13 C(13)', 'PRICE_NDS N(10,2)',
+    'CENO_Z N(10,2)', 'PRPRCS C(50)', 'NDS N(2,0)', 'SUMMA N(10,2)', 'SUM_NDS N(10,2)',
+    'GTD C(30)', 'ORG_SERT C(100)', 'SERT_N C(100)', 'DAT_SERT D', 'DECL C(100)',
+    'SERIES C(50)', 'DZ D', 'SROK_S D', 'GV N(1,0)', 'MARKTAG N(1,0)',
+    'PLACEID C(20)', 'ACCEPT N(1,0)', 'DTPROIZ D', 'GTIN C(14)', 'NSF C(20)', 'DSF D'
 ]
 
+CUSTOM_FIELDS_STR = "; ".join(FIELDS)
+
+# {FIELD_NAME: max_len} — чтобы не парсить FIELDS на каждое значение
+C_MAX_LEN: dict[str, int] = {}
+for _spec in FIELDS:
+    _parts = _spec.split()
+    _name, _type_spec = _parts[0], _parts[1]
+    _m = re.match(r'C\((\d+)\)', _type_spec)
+    if _m:
+        C_MAX_LEN[_name] = int(_m.group(1))
+
+
+class PipelineResult(TypedDict):
+    """Результат прогона — для внешней логики отправки писем."""
+    had_documents: bool          # были ли документы в БД за сегодня
+    processed: list[str]         # успешно сформированные DBF
+    failed: list[str]            # упали при записи DBF (status остался 0)
+    skipped_empty: list[str]     # процедура вернула 0 строк
+
 
 # ============================================
-# DATA CONVERSION FUNCTION
+# БД
 # ============================================
-def convert_db_row_to_dict(columns, row):
-    """
-    Converts a database row to a dictionary with proper types for DBF
-    """
+def get_db_conn() -> pyodbc.Connection:
+    load_dotenv()
+    conn_str = (
+        f"DRIVER={{{os.getenv('DB_DRIVER')}}}; "
+        f"SERVER={os.getenv('DB_SERVER')}; "
+        f"DATABASE={os.getenv('DB_DATABASE', 'UD')}; "
+        f"UID={os.getenv('DB_USER')}; "
+        f"PWD={os.getenv('DB_PASSWORD')}"
+    )
+    conn = pyodbc.connect(conn_str)
+    logger.info("DB connection established")
+    return conn
+
+
+def get_docs_from_db(conn: pyodbc.Connection) -> list[tuple]:
+    """Шаг 1: получаем список необработанных документов Триумфа за сегодня."""
+    cur = conn.cursor()
+    try:
+        cur.execute("exec bim_add_docs_to_dbf_list")
+        cur.execute(
+            """
+            select docno, customer
+            from bim_dbf_list
+            where status = 0
+              and customer = ?
+              and docdate >= dateadd(dd, datediff(dd, 0, getdate()), 0)
+            """,
+            (CUSTOMER,),
+        )
+        return cur.fetchall()
+    finally:
+        cur.close()
+
+
+def get_customer_details(conn: pyodbc.Connection, docno: str) -> list[dict]:
+    """Шаг 2: получаем строки накладной по документу."""
+    cur = conn.cursor()
+    try:
+        cur.execute("EXEC bim_dbf_for_customers ?, ?", (CUSTOMER, docno))
+        if not cur.description:
+            return []
+        columns = [c[0] for c in cur.description]
+        return [dict(zip(columns, row)) for row in cur.fetchall()]
+    finally:
+        cur.close()
+
+
+def update_doc_status(conn: pyodbc.Connection, docno: str) -> None:
+    """Шаг 4: помечаем документ как успешно выгруженный."""
+    cur = conn.cursor()
+    try:
+        cur.execute("update bim_dbf_list set status = 1 where docno = ?", (docno,))
+        conn.commit()
+        logger.info(f"Document {docno}: status -> 1")
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        cur.close()
+
+
+# ============================================
+# КОНВЕРТАЦИЯ СТРОКИ БД -> DBF
+# ============================================
+def convert_db_row_to_dict(row_dict: dict) -> dict:
     result = {}
-    
-    for i, col_name in enumerate(columns):
-        value = row[i]
-        
-        # Mapping from DB column names to DBF field names
-        dbf_field = col_name.upper()
-        
-        # Handle None values
+    for col_name, value in row_dict.items():
+        name = col_name.upper()
+
         if value is None:
-            result[dbf_field] = None
+            result[name] = None
             continue
-        
-        # Handle date values
-        if isinstance(value, (datetime, date)):
-            result[dbf_field] = value
+
+        # ВАЖНО: datetime — подкласс date, поэтому проверяем его первым
+        if isinstance(value, datetime):
+            result[name] = value.date()
             continue
-        
-        # Handle numeric values
+        if isinstance(value, date):
+            result[name] = value
+            continue
+        if isinstance(value, bool):
+            result[name] = int(value)
+            continue
         if isinstance(value, (int, float, Decimal)):
-            result[dbf_field] = value
+            result[name] = value
             continue
-        
-        # Handle string values (truncate to max length)
+
+        if isinstance(value, bytes):
+            value = value.decode('cp1251', errors='replace')
+
         if isinstance(value, str):
-            # Find the maximum field length
-            for field_spec in FIELDS:
-                field_name = field_spec.split()[0]
-                if field_name == dbf_field:
-                    # Extract length from spec like 'C(20)' or 'N(10,2)'
-                    match = re.search(r'\((\d+)', field_spec)
-                    if match:
-                        max_len = int(match.group(1))
-                        if len(value) > max_len:
-                            logger.warning(f"Truncated field {dbf_field}: {len(value)} -> {max_len}")
-                            value = value[:max_len]
-                    break
-            result[dbf_field] = value
+            max_len = C_MAX_LEN.get(name)
+            if max_len and len(value) > max_len:
+                logger.warning(f"Truncated {name}: {len(value)} -> {max_len}")
+                value = value[:max_len]
+            result[name] = value
             continue
-        
-        # Everything else - convert to string
-        result[dbf_field] = str(value)
-    
+
+        result[name] = str(value)
     return result
 
 
-def get_sql_query_from_file(sql_file_path: str) -> str:
-    """
-    Reads SQL from file and returns only the SELECT statement
-    """
-    with open(sql_file_path, 'r', encoding='utf-8') as f:
-        sql_content = f.read()
-    
-    # Split by GO statements
-    statements = []
-    current = []
-    
-    for line in sql_content.split('\n'):
-        line = line.strip()
-        if line.upper() == 'GO':
-            if current:
-                statements.append('\n'.join(current))
-                current = []
-        else:
-            current.append(line)
-    
-    if current:
-        statements.append('\n'.join(current))
-    
-    # Find the last statement that contains SELECT
-    for stmt in reversed(statements):
-        if 'SELECT' in stmt.upper():
-            logger.info("Found SELECT statement")
-            return stmt
-    
-    logger.warning("No SELECT statement found, using entire file")
-    return sql_content
+# ============================================
+# ФАЙЛЫ
+# ============================================
+def safe_filename(docno: str) -> str:
+    base = re.sub(r'[\\/*?:"<>|]', '_', str(docno)).strip()
+    if not base:
+        raise ValueError(f"Empty docno: {docno!r}")
+    return f"{base}.dbf"
+
+
+def archive_old_files(directory: str, old_dir_name: str = "old") -> None:
+    """Переносит существующие .dbf в подпапку old с меткой времени."""
+    old_path = os.path.join(directory, old_dir_name)
+    os.makedirs(old_path, exist_ok=True)
+
+    moved = 0
+    for filename in os.listdir(directory):
+        if not filename.lower().endswith('.dbf'):
+            continue
+        src = os.path.join(directory, filename)
+        if not os.path.isfile(src):
+            continue
+        base = os.path.splitext(filename)[0]
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        dst = os.path.join(old_path, f"{base}_{ts}.dbf")
+        try:
+            shutil.move(src, dst)
+            logger.info(f"Archived: {filename} -> old/{os.path.basename(dst)}")
+            moved += 1
+        except Exception:
+            logger.exception(f"Failed to archive {filename}")
+    logger.info(f"Archived {moved} file(s)" if moved else "No DBF files to archive")
 
 
 # ============================================
-# MAIN DBF CREATION FUNCTION (FROM SQL FILE)
+# ОСНОВНОЙ ПАЙПЛАЙН
 # ============================================
-def create_dbf_from_sql_file(
-    sql_file_path: str,
-    output_dir: str = "data/exports/triumph",
-    query_timeout: int = 600,
-    connection_timeout: int = 60,
-    archive_old: bool = True  # ← ДОБАВЛЕНО!
-):
+def create_dbf_for_triumf(output_dir: str = OUTPUT_DIR) -> PipelineResult:
     """
-    Creates a DBF file in CP866 (DOS) encoding
-    from data retrieved by executing SQL from a file
+    Сканирует БД на документы Триумфа за сегодня и формирует по одному DBF на документ.
+
+    Возвращает PipelineResult для внешней логики (например, отправки писем):
+    - had_documents == False  → документов не было
+    - had_documents == True   → были; списки processed/failed/skipped_empty для тикета
+    """
+    result: PipelineResult = {
+        "had_documents": False,
+        "processed": [],
+        "failed": [],
+        "skipped_empty": [],
+    }
+
+    conn = None
+    try:
+        conn = get_db_conn()
+
+        # 1. Список необработанных накладных Триумфа
+        documents = get_docs_from_db(conn)
+        if not documents:
+            logger.info(f"No documents for '{CUSTOMER}' today.")
+            return result  # had_documents остаётся False
+
+        result["had_documents"] = True
+        logger.info(f"Found {len(documents)} document(s) to process.")
+
+        # 2. Подготовка директории (один раз до цикла)
+        os.makedirs(output_dir, exist_ok=True)
+        archive_old_files(output_dir)
+
+        # 3. Обход документов
+        for docno, _ in documents:
+            docno = str(docno)
+            logger.info(f"Processing document '{docno}'")
+
+            rows = get_customer_details(conn, docno)
+            if not rows:
+                logger.warning(f"Document {docno}: 0 rows. Skipping.")
+                result["skipped_empty"].append(docno)
+                continue
+
+            dbf_path = os.path.join(output_dir, safe_filename(docno))
+            table = None
+            try:
+                table = Table(dbf_path, CUSTOM_FIELDS_STR, codepage='cp866')
+                table.open(mode=dbf.READ_WRITE)
+                for row in rows:
+                    table.append(convert_db_row_to_dict(row))
+                table.close()
+                table = None
+                logger.info(f"Written DBF: {dbf_path} ({len(rows)} rows)")
+            except Exception:
+                logger.exception(f"Failed to write DBF for {docno}")
+                if table is not None:
+                    try:
+                        table.close()
+                    except Exception:
+                        logger.exception(f"Failed to close table for {docno}")
+                if os.path.exists(dbf_path):
+                    try:
+                        os.remove(dbf_path)
+                    except OSError:
+                        logger.exception(f"Failed to remove {dbf_path}")
+                result["failed"].append(docno)
+                continue
+
+            # 4. Обновляем статус
+            update_doc_status(conn, docno)
+            result["processed"].append(docno)
+
+        logger.info(
+            f"Pipeline finished: "
+            f"processed={len(result['processed'])}, "
+            f"failed={len(result['failed'])}, "
+            f"skipped_empty={len(result['skipped_empty'])}"
+        )
+        return result
+
+    except Exception:
+        logger.exception("Global pipeline failure")
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
+            logger.info("DB connection closed.")
+
+
+
+
+
+def send_email(subject:str, body:str)->bool:
+    """
+    Отправляет email с результатом выполнения скрипта
     
     Args:
-        sql_file_path: Path to SQL file with query
-        output_dir: Directory where DBF file will be saved
-        query_timeout: Query execution timeout in seconds
-        connection_timeout: Connection timeout in seconds
-        archive_old: Whether to archive existing DBF files (default: True)
+        subject: тема письма
+        body: тело письма
     """
-    start_time = time.time()
-    
     try:
-        # 1. Archive old files if enabled
-        if archive_old:
-            logger.info("Checking for old DBF files to archive...")
-            archive_old_files(output_dir)
+        msg = MIMEMultipart()
+        msg['From'] = EMAIL_FROM
+        msg['To'] = EMAIL_TO
+        msg['Subject'] = subject
+        msg.attach(MIMEText(body, 'plain', 'utf-8'))
         
-        # 2. Read and parse SQL from file
-        logger.info(f"Reading SQL from file: {sql_file_path}")
-        sql_query = get_sql_query_from_file(sql_file_path)
+        # Для порта 25 НЕ используем STARTTLS
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT) as server:
+            # server.starttls()  # ЗАКОММЕНТИРОВАНО - для порта 25 не нужно
+            server.send_message(msg)
         
-        # 3. Add SET NOCOUNT ON if not present
-        if 'SET NOCOUNT ON' not in sql_query.upper():
-            sql_query = 'SET NOCOUNT ON;\n' + sql_query
-            logger.info("Added SET NOCOUNT ON to query")
-        
-        # 4. Connect to database
-        logger.info(f"Connecting to database (timeout: {connection_timeout}s)...")
-        conn = get_db_conn()
-        logger.info("Database connection established")
-        
-        # 5. Execute SQL query
-        logger.info(f"Executing SQL query (timeout: {query_timeout}s)...")
-        logger.info("This may take some time. Please wait...")
-        
-        cursor = conn.cursor()
-        cursor.execute(sql_query)
-        
-        # 6. Get column names
-        columns = [column[0] for column in cursor.description] if cursor.description else []
-        
-        if len(columns) == 0:
-            logger.error("Query returned no columns")
-            conn.close()
-            return False
-        
-        # 7. Fetch all data
-        logger.info("Fetching data from database...")
-        data = cursor.fetchall()
-        
-        if not data:
-            logger.warning("No data to write to DBF")
-            conn.close()
-            return False
-        
-        elapsed = time.time() - start_time
-        logger.info(f"Retrieved {len(data)} records, {len(columns)} columns in {elapsed:.2f}s")
-        
-        # 8. Convert data to dictionaries
-        logger.info("Converting data...")
-        records = []
-        for row in data:
-            record = convert_db_row_to_dict(columns, row)
-            records.append(record)
-        
-        # 9. Determine output filename
-        dcode = str(records[0].get('DCODE', 'unknown')) if records else 'unknown'
-        date_str = datetime.now().strftime("%Y%m%d_%H%M%S")
-        filename = f"{dcode}_{date_str}.dbf"
-        
-        # Create output directory if it doesn't exist
-        os.makedirs(output_dir, exist_ok=True)
-        output_path = os.path.join(output_dir, filename)
-        
-        # 10. Create DBF file
-        logger.info(f"Creating DBF file: {output_path}")
-        table = Table(output_path, FIELDS, codepage='cp866')
-        
-        from dbf import READ_WRITE
-        with table.open(mode=READ_WRITE) as dbf:
-            for record in records:
-                # Clean record: keep only fields from structure
-                clean_record = {}
-                for field_spec in FIELDS:
-                    field_name = field_spec.split()[0]
-                    clean_record[field_name] = record.get(field_name, None)
-                
-                dbf.append(clean_record)
-        
-        # 11. Verify result
-        file_size = os.path.getsize(output_path)
-        total_time = time.time() - start_time
-        logger.info(f"DBF file created: {output_path}")
-        logger.info(f"File size: {file_size} bytes")
-        logger.info(f"Records: {len(records)}")
-        logger.info(f"Total execution time: {total_time:.2f} seconds")
-        
-        # 12. Show file version
-        with open(output_path, 'rb') as f:
-            version_byte = f.read(1)[0]
-            logger.info(f"DBF version: 0x{version_byte:02X} (dBASE III PLUS)")
-        
-        # 13. Close connection
-        conn.close()
-        
-        logger.info("="*60)
-        logger.info(f"COMPLETED: File is ready: {output_path}")
-        logger.info("="*60)
-        
+        logger.info(f"Email sent successfully: {subject}")
         return True
         
-    except pyodbc.Error as e:
-        if "timeout" in str(e).lower() or "timed out" in str(e).lower():
-            logger.error(f"Query timeout exceeded ({query_timeout}s): {e}")
-            logger.error("Try increasing query_timeout in configuration")
-        else:
-            logger.error(f"Database error: {e}")
-        return False
     except Exception as e:
-        logger.error(f"Error creating DBF: {e}")
-        import traceback
-        traceback.print_exc()
+        logger.error(f"Failed to send email: {e}")
         return False
 
 
 # ============================================
-# ENTRY POINT
+# ТОЧКА ВХОДА
 # ============================================
 if __name__ == "__main__":
-
-    # ===== CONFIGURATION =====
-    SQL_FILE_PATH = "sql/Triumph.sql"
-    OUTPUT_DIR = "data/exports/triumph"
-    QUERY_TIMEOUT = 600      # 10 minutes
-    CONNECTION_TIMEOUT = 60  # 1 minute
-    ARCHIVE_OLD = True       # Archive old DBF files to old/ subdirectory
-    # =========================
-    
-    if not os.path.exists(SQL_FILE_PATH):
-        logger.error(f"SQL file not found: {SQL_FILE_PATH}")
-        sys.exit(1)
-    
-    success = create_dbf_from_sql_file(
-        sql_file_path=SQL_FILE_PATH,
-        output_dir=OUTPUT_DIR,
-        query_timeout=QUERY_TIMEOUT,
-        connection_timeout=CONNECTION_TIMEOUT,
-        archive_old=ARCHIVE_OLD
-    )
-    
-    if success:
-        sys.exit(0)
+    result = create_dbf_for_triumf()
+    now = datetime.now()
+    date_str = now.strftime('%d.%m.%Y')
+    subject = f'ОТГРУЗКА ТРИУМФ {date_str}'
+   
+    if not result["had_documents"]:
+        body = f"""
+Сегодня, {date_str}, нет отгрузок для "{CUSTOMER}" .        
+        """
+        send_email(subject,body)
+        
+        logger.info("[EMAIL] Would send: no documents today")
     else:
-        sys.exit(1)
+        processed = result["processed"]
+        failed = result["failed"]
+        skipped = result["skipped_empty"]
+
+        body = (
+            f'Сегодня, {date_str}, обработаны документы на отгрузку для клиента "{CUSTOMER}".\n\n'
+            f"dbf сформированы: {len(result['processed'])}\n\n"
+            f"Документы: {result['processed']}\n\n"
+
+        )
+        send_email(subject,body)
+        logger.info(f"[EMAIL] Would send: ticket with docnos {result['processed']}")
+        if result["failed"]:
+            logger.info(f"[EMAIL] Also failed: {result['failed']}")
+        if result["skipped_empty"]:
+            logger.info(f"[EMAIL] Also empty: {result['skipped_empty']}")
